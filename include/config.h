@@ -94,12 +94,26 @@
 // ~19-22 uV/K according to the eevblog thread, still needs a real calibration.
 #define TC_SENS_UV_PER_C            21.0f
 #define TC_OFFSET_UV                0.0f
-#define TC_POLARITY                 (-1)    // green is TC+ on this cartridge, red is grounded
+#define TC_POLARITY                 (1)    // green is TC+ on this cartridge, red is grounded
 
 // starting PID gains, nowhere near tuned yet
-#define PID_KP                      0.030f
-#define PID_KI                      0.004f
-#define PID_KD                      0.000f
+// Kd/Kp is roughly how many seconds ahead the controller looks. With no Kd the
+// tip coasted 22 C past the setpoint on a 7 A supply, because heat is still
+// flowing from the element to the sensor when the demand drops to 0.
+#define PID_KP                      0.050f
+#define PID_KI                      0.0045f
+#define PID_KD                      0.05f
+// smoothing on the Kd term (0 = none). The tip reading scatters about +-0.3 C,
+// and unfiltered that shows up as heater duty jitter.
+#define PID_D_FILTER                0.3f
+// Kd ignores tip changes slower than this (C/s). At the setpoint the sensor
+// scatter made Kd kick the duty around and the tip held ~1 C high. Heat-up and
+// load recovery run at 40-65 C/s, so they still get the full Kd.
+#define PID_D_DEADBAND              10.0f
+// The integral only builds while the tip is within this many C of the setpoint.
+// Without it the integral wound up to ~0.1 duty during the climb (hold needs
+// ~0.025) and took 10+ s to bleed off, leaving the tip ~1 C high. 0 = off.
+#define PID_I_ZONE                  5.0f
 
 
 #define I2C_BAUD_HZ                 400000

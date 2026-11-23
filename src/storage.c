@@ -176,6 +176,9 @@ void storage_init(void) {
         seq = 0;
     }
     sanitize(&current);
+    // Polarity is a wiring fact, not a user setting. Always take it from
+    // config.h so a value saved in flash can't override it.
+    current.tc_polarity = TC_POLARITY;
     in_flash = current;
 
     save_timer = xTimerCreate("save", pdMS_TO_TICKS(SETTINGS_SAVE_DELAY_MS), pdFALSE, NULL, save_timer_cb);

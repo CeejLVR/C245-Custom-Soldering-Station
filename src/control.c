@@ -264,6 +264,9 @@ static void control_task(void *arg) {
 
     const float dt = CONTROL_PERIOD_MS / 1000.0f;
     pid_init(&pid, PID_KP, PID_KI, PID_KD, dt, 0.0f, HEATER_MAX_DUTY);
+    pid_set_d_filter(&pid, PID_D_FILTER);
+    pid_set_d_deadband(&pid, PID_D_DEADBAND * dt);   // C/s -> C per sample
+    pid_set_i_zone(&pid, PID_I_ZONE);
 
     settings_t cfg;
     station_status_t st = {0};
