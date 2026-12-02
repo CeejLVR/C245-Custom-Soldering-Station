@@ -23,13 +23,13 @@ typedef enum {
 typedef enum {
     FAULT_NONE = 0,
     FAULT_ADC,              // ADS1220 isn't answering
-    FAULT_CJ_SENSOR,        // MCP9808 missing or reading garbage
+    FAULT_CJ_SENSOR,        // ADS1220 temp sensor not reading or out of range
     FAULT_TC_RANGE,         // thermocouple pegged or impossibly cold
     FAULT_OVERTEMP,
     FAULT_RUNAWAY,          // heating hard, temp not going up
     FAULT_CONTROL_STALL,    // control task stopped checking in
     FAULT_EXT_WDT,          // 74HC123 failed its self test
-    FAULT_INTERLOCK,        // heater/relay interlock refused something
+    FAULT_INTERLOCK,        // tried to measure before the heater was off and settled
     FAULT_WDT_RESET,        // the Pico's own watchdog reset us
     FAULT_COUNT
 } fault_t;
@@ -45,6 +45,7 @@ typedef struct {
     int16_t setpoint_c;
     uint8_t preset;
     bool tip_present;
+    bool in_stand;
     bool enabled;
     bool armed;
     uint32_t time_ms;

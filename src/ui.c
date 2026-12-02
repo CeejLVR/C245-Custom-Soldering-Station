@@ -49,8 +49,8 @@ static bool oled_init(void) {
 }
 
 // Push the frame one page (8 rows) at a time and let go of the bus in
-// between. A full frame is ~23ms and the control task needs the bus for the
-// MCP9808 every 100ms.
+// between. A full frame is ~23ms, and this keeps the bus free for anything
+// else that ends up on it.
 static bool oled_flush(void) {
     for (uint8_t page = 0; page < OLED_H / 8; page++) {
         if (!bus_lock(pdMS_TO_TICKS(50)))
@@ -142,11 +142,23 @@ static void draw_header(const station_status_t *st) {
     text_right(0, buf);
 }
 
+// Whole degrees for the screen. The tip reading scatters about +-0.3 C, so at a
+// setpoint sitting near x.5 plain rounding makes the number flip back and forth.
+// Keep showing the current number until the real value is clearly past it.
+#define TEMP_SHOW_HYST_C 1.2f
+static int shown_temp(float t) {
+    static int shown = -1000;
+    float d = t - (float)shown;
+    if (d > TEMP_SHOW_HYST_C || d < -TEMP_SHOW_HYST_C)
+        shown = (int)(t + 0.5f);
+    return shown;
+}
+
 static void draw_number_view(const station_status_t *st) {
     char buf[22];
 
     if (st->tip_present)
-        snprintf(buf, sizeof buf, "%3d", (int)(st->tip_c + 0.5f));
+        snprintf(buf, sizeof buf, "%3d", shown_temp(st->tip_c));
     else
         snprintf(buf, sizeof buf, "---");
     int x = text(8, 14, buf, 3);
@@ -193,7 +205,7 @@ static void draw_graph_view(const station_status_t *st) {
     }
 
     char buf[22];
-    snprintf(buf, sizeof buf, "%dC", (int)(st->tip_c + 0.5f));
+    snprintf(buf, sizeof buf, "%dC", shown_temp(st->tip_c));
     text(0, GRAPH_TOP + 1, buf, 1);
 }
 

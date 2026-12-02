@@ -6,25 +6,26 @@
 #include "queue.h"
 #include "timers.h"
 
+#include "hardware/gpio.h"
 #include "hardware/watchdog.h"
 #include "pico/time.h"
 
 #include "pid.h"
-
+#include "storage.h"
 #include "config.h"
+#include "PinDefinitions.h"
 #include "station.h"
 #include "heater.h"
 #include "sensors.h"
 #include "storage.h"
 
 // The control loop, every 100ms:
-//   heater off -> read the cold junction -> close relays, read the TC, open relays
+//   heater off -> let the sense lines settle -> read the TC, read the cold junction (once a second)
 //   -> run the PID -> heater on for whatever's left of the period
 //
 // On the C245 the thermocouple and heater share wires, so we can only measure
-// with the heater off. heater.c won't close the relays while the heater is on
-// (or the other way around), so if the order here ever gets messed up you get
-// an INTERLOCK fault instead of 24V going into the ADC.
+// with the heater off. If the order here ever gets messed up you get an
+// INTERLOCK fault instead of a bad reading going into the PID.
 
 static QueueHandle_t status_q;  // 1 slot, always the newest status
 static QueueHandle_t cmd_q;
@@ -37,6 +38,8 @@ static bool pid_running;
 
 static fault_t fault = FAULT_NONE;
 static bool enabled, standby, tip_present;
+static bool in_stand, left_stand;   // left_stand: set for one loop when the handle comes out
+static int stand_count;
 static int cj_fails, adc_fails;
 static uint32_t cycle;
 
@@ -133,6 +136,9 @@ static void handle_commands(void) {
             break;
 
         case CMD_WAKE:
+            // resting in the stand stays in standby; lifting it wakes it up
+            if (in_stand)
+                break;
             if (standby) {
                 standby = false;
                 xTimerStop(off_timer, 0);
@@ -158,35 +164,76 @@ static void handle_commands(void) {
     }
 }
 
-// Once a second, turn on the ADS1220's burnout current sources. With no tip
-// in the handle there's nothing connecting the two inputs, so the sources
-// pull them apart and the reading goes to full scale.
-static void check_tip(void) {
-    int32_t raw;
-    if (ads_burnout(true)) {
-        vTaskDelay(pdMS_TO_TICKS(TIP_CHECK_SETTLE_MS));
-        if (ads_convert(&raw, ADC_TIMEOUT_MS)) {
-            if (raw <= -ADC_SATURATION_CODE) {
-                // pinned at negative full scale - something's wrong with the input wiring
-                set_fault(FAULT_TC_RANGE);
-                tip_present = false;
-            } else {
-                tip_present = ads_to_uv(raw) < TIP_CHECK_OPEN_UV;
-            }
-        }
-    }
-    ads_burnout(false);
-    wait_us(1000);      // let C8 drain before the real reading
+// ---------- stand ----------
+
+static void stand_init(void) {
+    gpio_init(PIN_STAND);
+    gpio_set_dir(PIN_STAND, GPIO_IN);
+    gpio_pull_up(PIN_STAND);    // backup for the external pull-up
 }
 
-// Everything that happens with the sense relays closed. Returns true if we
-// got a usable thermocouple reading.
+// Called with the heater off and settled, so the tip is at ground and the
+// return wire drop can't make the handle look like it left the stand.
+static void stand_update(void) {
+    left_stand = false;
+    if (!STAND_DETECT_ENABLED) {
+        in_stand = false;
+        return;
+    }
+    bool low = !gpio_get(PIN_STAND);
+    if (low == in_stand) {
+        stand_count = 0;
+        return;
+    }
+    if (++stand_count >= STAND_DEBOUNCE_N) {
+        stand_count = 0;
+        in_stand = low;
+        left_stand = !low;
+    }
+}
+
+// In the stand -> standby, and the auto-off countdown starts. Out of the
+// stand -> back to full temperature, and the no-input timer takes over again.
+static void apply_stand(void) {
+    if (!enabled)
+        return;
+    if (in_stand && !standby) {
+        standby = true;
+        xTimerStop(sleep_timer, 0);
+        xTimerReset(off_timer, 0);
+    } else if (left_stand && standby) {
+        standby = false;
+        xTimerStop(off_timer, 0);
+        xTimerReset(sleep_timer, 0);
+    }
+}
+
+// Once a second, push 10uA into AIN1 and see where it goes. With a tip in it
+// flows to ground through R8 and the TC. With no tip AIN1 floats. The
+// reading has to land in the expected band, so a dead source reads as no tip.
+static void check_tip(void) {
+    int32_t raw;
+    if (ads_tip_source(true)) {
+        vTaskDelay(pdMS_TO_TICKS(TIP_CHECK_SETTLE_MS));
+        if (ads_convert(&raw, ADC_TIMEOUT_MS)) {
+            float drop_uv = -ads_to_uv(raw);
+            tip_present = drop_uv > TIP_CHECK_MIN_UV && drop_uv < TIP_CHECK_MAX_UV;
+        } else {
+            tip_present = false;
+        }
+    } else {
+        tip_present = false;
+    }
+    ads_tip_source(false);
+    wait_us(TIP_CHECK_DRAIN_US);      // let C8 drain before the real reading
+}
+
+// Returns true if we got a usable thermocouple reading.
 static bool measure(int32_t *code) {
-    if (!relays_close()) {
+    if (!heater_settled()) {
         set_fault(FAULT_INTERLOCK);
         return false;
     }
-    wait_us(RELAY_ON_US + INPUT_RC_SETTLE_US);
 
     if (cycle % TIP_CHECK_EVERY_N == 0)
         check_tip();
@@ -199,8 +246,6 @@ static bool measure(int32_t *code) {
         set_fault(FAULT_ADC);
     }
 
-    relays_open();
-    wait_us(RELAY_OFF_US);  // give them the full 1ms to actually open
     return ok;
 }
 
@@ -211,6 +256,7 @@ static void control_task(void *arg) {
     if (watchdog_caused_reboot()) set_fault(FAULT_WDT_RESET);
     if (!ads_init()) set_fault(FAULT_ADC);
     if (!cj_init()) set_fault(FAULT_CJ_SENSOR);
+    stand_init();
 
     sleep_timer = xTimerCreate("sleep", pdMS_TO_TICKS(SLEEP_TIMEOUT_S * 1000u), pdFALSE, NULL, sleep_expired);
     off_timer = xTimerCreate("autooff", pdMS_TO_TICKS(AUTO_OFF_TIMEOUT_S * 1000u), pdFALSE, NULL, off_expired);
@@ -218,6 +264,9 @@ static void control_task(void *arg) {
 
     const float dt = CONTROL_PERIOD_MS / 1000.0f;
     pid_init(&pid, PID_KP, PID_KI, PID_KD, dt, 0.0f, HEATER_MAX_DUTY);
+    pid_set_d_filter(&pid, PID_D_FILTER);
+    pid_set_d_deadband(&pid, PID_D_DEADBAND * dt);   // C/s -> C per sample
+    pid_set_i_zone(&pid, PID_I_ZONE);
 
     settings_t cfg;
     station_status_t st = {0};
@@ -234,26 +283,36 @@ static void control_task(void *arg) {
         handle_commands();
 
         wait_us(HEATER_OFF_SETTLE_US);
-
-        // cold junction. if the OLED has the bus right now just keep the old value
-        float t;
-        if (cj_read(&t, pdMS_TO_TICKS(5)) && t > CJ_MIN_C && t < CJ_MAX_C) {
-            cj = t;
-            cj_fails = 0;
-        } else if (++cj_fails >= CJ_MAX_FAILS) {
-            set_fault(FAULT_CJ_SENSOR);
-        }
+        stand_update();
+        apply_stand();
 
         int32_t code = 0;
         bool got_reading = measure(&code);
+
+        // Cold junction, once a second, read AFTER the thermocouple. The first
+        // conversion after leaving temperature mode reads about 20uV off, so
+        // doing it here gives the ADC 100ms to recover before the next TC read.
+        // This cycle uses the cold junction from a second ago, which is fine.
+        if (cycle % CJ_READ_EVERY_N == CJ_READ_PHASE) {
+            float t;
+            if (cj_read(&t) && t > CJ_MIN_C && t < CJ_MAX_C) {
+                cj = t;
+                cj_fails = 0;
+            } else if (++cj_fails >= CJ_MAX_FAILS) {
+                set_fault(FAULT_CJ_SENSOR);
+            }
+        }
         if (got_reading) {
             uv = ads_to_uv(code);
             tc_cal_t cal = { cfg.tc_sens_uv_per_c, cfg.tc_offset_uv, cfg.tc_polarity };
             tip = tip_temp(uv, cj, &cal);
 
+            // pulling the tip floats AIN1, which can happen between tip checks
+            if (fabsf(uv) > TC_MAX_PLAUSIBLE_UV)
+                tip_present = false;
+
             if (tip_present) {
-                if (abs(code) >= ADC_SATURATION_CODE) set_fault(FAULT_TC_RANGE);
-                else if (tip > TEMP_ABS_MAX_C) set_fault(FAULT_OVERTEMP);
+                if (tip > TEMP_ABS_MAX_C) set_fault(FAULT_OVERTEMP);
                 else if (tip < TEMP_MIN_PLAUSIBLE_C) set_fault(FAULT_TC_RANGE);
             }
         }
@@ -319,6 +378,7 @@ static void control_task(void *arg) {
         st.setpoint_c = (int16_t)target;
         st.preset = cfg.active_preset;
         st.tip_present = tip_present;
+        st.in_stand = in_stand;
         st.enabled = enabled;
         st.armed = CFG_HEATER_ARMED && !heater_locked();
         st.time_ms = to_ms_since_boot(get_absolute_time());

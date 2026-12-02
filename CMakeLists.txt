@@ -70,4 +70,4 @@ target_compile_options(solder_station PRIVATE -Wall -Wextra -Wno-unused-paramete
 
 pico_enable_stdio_usb(solder_station 1)
 pico_enable_stdio_uart(solder_station 0)
-pico_add_extra_outputs(solder_station)
+pico_add_extra_outputs(solder_station)
