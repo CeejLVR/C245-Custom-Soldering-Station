@@ -91,7 +91,7 @@ Keep `CFG_HEATER_ARMED` at 0 until step 5.
 ## Still to do
  
 - Hardware version of the sensor/heater safety rule
-- Stand detection, buzzer, LEDs
+- Buzzer and LEDs for warning lights
 - Calibration menu
 - Changing PID values over USB without reflashing
 The screen font comes with pico-ssd1306.
